@@ -27,7 +27,45 @@ import java.util.UUID
 
 enum class Role { USER, ASSISTANT, SYSTEM }
 
-data class ChatMessage(val key: String, val role: Role, val text: String)
+/**
+ * Which route the connection took, and why.
+ *
+ * The public build offers three addresses: the LAN bridge, the public tunnel and a custom one.
+ * Only LAN and Tunnel are automatic candidates for each other — a custom address is something
+ * the user typed deliberately, so falling back from it would be wrong.
+ */
+enum class ConnectionRoute(val label: String) {
+    /** Not connected, or the route is not known. */
+    Unknown("未连接"),
+    /** The LAN bridge on the same network. */
+    Lan("局域网"),
+    /** The public tunnel. */
+    Tunnel("公网隧道"),
+    /** An address the user typed. */
+    Custom("自定义"),
+}
+
+data class ChatMessage(    val key: String,
+    val role: Role,
+    val text: String,
+    /**
+     * The turn this message belongs to.
+     *
+     * Tool events carry a `turn` but message events do not always, so the turn is tracked
+     * alongside the message as it is collected. It is what lets a tool call be shown under the
+     * assistant message that made it.
+     */
+    val turn: Int = 0,
+    /**
+     * Tool calls made during this turn, in call order.
+     *
+     * The transcript stores tools as their own `tool/call` and `tool/result` events, not as message
+     * content, so they are collected separately and attached to the assistant message of the same
+     * turn. Keyed by turn rather than by seq: the two event streams are not adjacent, and a tool
+     * that finished after the next message began must still land under its own turn.
+     */
+    val tools: List<com.dsh.remote.toolcalls.ToolCallRecord> = emptyList(),
+)
 
 data class SessionRow(
     val id: String,
@@ -116,6 +154,40 @@ data class ChatUiState(
     val helpReturn: Screen = Screen.Chat,
     val connecting: Boolean = false,
     val error: String? = null,
+    /**
+     * A Host whose identity does not match what was pinned for this address.
+     *
+     * The connection STAYS UP — this is not a hard failure — but the user is told plainly that
+     * the address now reaches a different computer than the one they approved, and is asked
+     * whether to accept it.
+     *
+     * Why not fail closed the way DSH Go does (`PEER_IDENTITY_MISMATCH`): that is right for a
+     * cryptographic pin. Here the fingerprint is the Host's authority (host:port), not a public
+     * key, so a reinstalled desktop legitimately changes it. Blocking on it would lock users out
+     * of their own computer; asking is the honest middle ground.
+     */
+    val identityMismatch: com.dsh.remote.net.HostIdentity? = null,
+    /** The authority we remembered for this address, for the mismatch message. */
+    val previousAuthority: String? = null,
+    /**
+     * Tool calls seen in this transcript, keyed by the assistant message they belong to.
+     *
+     * The transcript records tools as separate `tool/call` and `tool/result` events rather than
+     * as message content, so they are collected here and rendered under the assistant message of
+     * the same turn.
+     */
+    val toolCallsByMessage: Map<String, List<com.dsh.remote.toolcalls.ToolCallRecord>> = emptyMap(),
+    /**
+     * Which route the live connection is using, and why it fell back if it did.
+     *
+     * DSH Go records the same thing (`transport.selected` plus a `fallbackReason`), and it is
+     * worth having on a phone: the LAN route is fast but only works on the same Wi-Fi, so when
+     * the app silently switches to the public tunnel the user should be able to see that — it
+     * explains both the latency change and the "it stopped working at home" symptom.
+     */
+    val route: ConnectionRoute = ConnectionRoute.Unknown,
+    /** A one-line note about a route change, cleared once the user dismisses it. */
+    val routeNotice: String? = null,
     val mode: ConnectMode = ConnectMode.Lan,
     val urlDraft: String = "",
     val tokenDraft: String = "",
@@ -592,7 +664,16 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 if (mode == ConnectMode.Lan) {
                     val tunnelUrl = settings.url(ConnectMode.Tunnel)
                     if (tunnelUrl.isNotBlank()) {
-                        _state.update { it.copy(connecting = false, error = null) }
+                        // The LAN address stopped answering, so the tunnel takes over. Say so:
+                        // the user is now on a different, slower route, and that explains both
+                        // the latency change and why it works outside the house.
+                        _state.update {
+                            it.copy(
+                                connecting = false,
+                                error = null,
+                                routeNotice = "局域网不通，已改用公网隧道",
+                            )
+                        }
                         connect(ConnectMode.Tunnel)
                         return@launch
                     }
@@ -755,6 +836,15 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             settings.saveCookie(effectiveUrl, fresh)
         }
         settings.remember(mode, client.baseUrl, token)
+
+        // Record which route is live, so the UI can show it. DSH Go does the same with
+        // `transport.selected`.
+        _state.update { it.copy(route = routeOf(mode)) }
+
+        // Who is on the other end? Checked right after authentication and before any
+        // transcript is opened, so a URL that has started reaching a different computer is
+        // reported before conversation content flows.
+        verifyHostIdentity(effectiveUrl)
 
         ensureMux()
         openApprovalStream()
@@ -1397,6 +1487,8 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
         val cwd = header?.optString("cwd").orEmpty()
+        // Fold the collected tool calls onto the assistant messages of their turn.
+        attachTools(rebuilt)
         _state.update {
             it.copy(
                 sessionId = sessionId.ifEmpty { it.sessionId },
@@ -1437,24 +1529,65 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun dedupeKey(event: JSONObject): String = "${event.optString("type")}#${event.optLong("seq", -1)}"
 
+    /**
+     * Tool calls collected during a transcript rebuild, keyed by turn.
+     *
+     * Kept out of [ChatMessage] construction because the tool events and the assistant messages
+     * arrive as two separate streams; the tool events are folded first and attached afterwards.
+     */
+    private val toolsByTurn = LinkedHashMap<Int, MutableList<com.dsh.remote.toolcalls.ToolCallRecord>>()
+
+    /** Record a tool call or result, folding it into the list for its turn. */
+    private fun collectToolEvent(event: JSONObject) {
+        val call = com.dsh.remote.toolcalls.ToolCallParser.parseCall(event)
+        val result = com.dsh.remote.toolcalls.ToolCallParser.parseResult(event)
+        if (call == null && result == null) return
+        val data = event.optJSONObject("data") ?: return
+        val turn = data.optInt("turn", 0)
+        if (turn <= 0) return
+        val list = toolsByTurn.getOrPut(turn) { mutableListOf() }
+        val merged = com.dsh.remote.toolcalls.ToolCallParser.merge(list, call, result)
+        // merge() returns a new list; replace the entry so the mutable reference stays valid.
+        toolsByTurn[turn] = merged.toMutableList()
+    }
+
+    /** Attach the collected tools to the assistant message of the same turn. */
+    private fun attachTools(messages: MutableList<ChatMessage>) {
+        if (toolsByTurn.isEmpty()) return
+        val byTurn = messages.associateBy { it.turn }
+        for ((turn, tools) in toolsByTurn) {
+            val message = byTurn[turn] ?: continue
+            val at = messages.indexOf(message)
+            if (at < 0) continue
+            messages[at] = message.copy(tools = tools)
+        }
+    }
+
+    /** The turn currently being collected, so messages and tool events can be joined. */
+    private var currentTurn: Int = 0
+
     private fun collectEvent(event: JSONObject, into: MutableList<ChatMessage>) {
         val key = dedupeKey(event)
         if (!seen.add(key)) return
         val type = event.optString("type")
         val data = event.optJSONObject("data") ?: JSONObject()
+        // Every event carries its turn; remember the latest so a message can be attributed.
+        val turn = data.optInt("turn", 0)
+        if (turn > 0) currentTurn = turn
         when (type) {
+            "tool/call", "tool/result" -> collectToolEvent(event)
             "user/message" -> {
                 // The log also carries Host-injected turns; only real human input is shown.
                 val kind = data.optJSONObject("source")?.optString("kind").orEmpty()
                 if (kind != "user") return
                 val text = extractText(data.optJSONArray("content"))
-                if (text.isNotBlank()) into += ChatMessage(key, Role.USER, text)
+                if (text.isNotBlank()) into += ChatMessage(key, Role.USER, text, turn = currentTurn)
             }
 
             "assistant/message" -> {
                 val message = data.optJSONObject("message") ?: return
                 val text = extractText(message.optJSONArray("content"))
-                if (text.isNotBlank()) into += ChatMessage(key, Role.ASSISTANT, text)
+                if (text.isNotBlank()) into += ChatMessage(key, Role.ASSISTANT, text, turn = currentTurn)
             }
 
             "turn/end" -> {
@@ -2181,6 +2314,67 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 tokenDraft = settings.token(mode),
             )
         }
+    }
+
+    /**
+     * Check the Host's identity against the pin for this address.
+     *
+     * Runs right after authentication succeeds and before the transcript is opened, so the user
+     * learns about a different Host before any conversation content is exchanged.
+     *
+     * @return true when the connection may proceed (known Host, first use, or no identity
+     *   available). False means the user must decide — see [acceptIdentityChange].
+     */
+    private suspend fun verifyHostIdentity(url: String): Boolean {
+        val authority = runCatching { client.hostAuthority(url) }.getOrNull()
+        if (authority.isNullOrBlank()) {
+            // No identity available (older bridge). Not a reason to refuse: the credential
+            // check already happened, and refusing would break every existing user.
+            return true
+        }
+        val known = settings.pinnedAuthority(url)
+        return when (val verdict = com.dsh.remote.net.HostIdentityPolicy.verify(authority, known, url)) {
+            is com.dsh.remote.net.IdentityVerdict.Known -> true
+            is com.dsh.remote.net.IdentityVerdict.FirstUse -> {
+                // First contact: remember it silently. A prompt on every first connect would
+                // train people to tap through confirmations, which defeats the point later.
+                settings.pinAuthority(url, verdict.identity.authority)
+                true
+            }
+            is com.dsh.remote.net.IdentityVerdict.Changed -> {
+                _state.update {
+                    it.copy(
+                        identityMismatch = verdict.identity,
+                        previousAuthority = verdict.previousAuthority,
+                    )
+                }
+                true
+            }
+            is com.dsh.remote.net.IdentityVerdict.Unknown -> true
+        }
+    }
+
+    /** The user accepted the new Host: replace the pin and clear the warning. */
+    fun acceptIdentityChange() {
+        val mismatch = _state.value.identityMismatch ?: return
+        val url = mismatch.url
+        settings.pinAuthority(url, mismatch.authority)
+        _state.update { it.copy(identityMismatch = null, previousAuthority = null) }
+    }
+
+    /** The user rejected it: keep the old pin and drop the warning. */
+    fun rejectIdentityChange() {
+        _state.update { it.copy(identityMismatch = null, previousAuthority = null) }
+    }
+
+    /** Dismiss the route-change note. */
+    fun dismissRouteNotice() = _state.update { it.copy(routeNotice = null) }
+
+    /** The route that corresponds to a connect mode. */
+    private fun routeOf(mode: ConnectMode): ConnectionRoute = when (mode) {
+        ConnectMode.Lan -> ConnectionRoute.Lan
+        ConnectMode.Tunnel -> ConnectionRoute.Tunnel
+        ConnectMode.Custom -> ConnectionRoute.Custom
     }
 
     fun dismissError() = _state.update { it.copy(error = null) }

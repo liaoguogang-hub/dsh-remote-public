@@ -76,6 +76,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -88,6 +89,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
@@ -126,6 +128,9 @@ fun ChatScreen(
     onApproval: (ApprovalRequest, Boolean) -> Unit,
     onQuestionAnswer: (QuestionRequest, Map<String, List<String>>) -> Unit,
     onDismissError: () -> Unit,
+    onAcceptIdentity: () -> Unit,
+    onRejectIdentity: () -> Unit,
+    onDismissRouteNotice: () -> Unit,
     onLoadEarlier: () -> Unit,
     onSessionQueryChange: (String) -> Unit,
     onOrderByChange: (String) -> Unit,
@@ -308,6 +313,17 @@ fun ChatScreen(
                                     fontSize = 10.sp,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
+                                // Which route is live. LAN is fast but only works on the same
+                                // network, so the user should be able to see when the app
+                                // quietly moved to the public tunnel.
+                                if (state.connected && state.route != ConnectionRoute.Unknown) {
+                                    Spacer(Modifier.width(5.dp))
+                                    Text(
+                                        "· ${state.route.label}",
+                                        fontSize = 10.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
                             }
                         }
                     },
@@ -337,6 +353,64 @@ fun ChatScreen(
                     .padding(inner)
                     .imePadding(),
             ) {
+                // The app moved to another route on its own (LAN stopped answering).
+                state.routeNotice?.let { notice ->
+                    Surface(
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                notice,
+                                modifier = Modifier.weight(1f),
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            )
+                            TextButton(onClick = onDismissRouteNotice) {
+                                Text("关闭", fontSize = 11.sp)
+                            }
+                        }
+                    }
+                }
+
+                // The address now reaches a DIFFERENT computer than the one the user approved.
+                // Not a blocker — the connection works — but it must be said out loud, because
+                // it is the moment prompts and files start going somewhere unexpected.
+                state.identityMismatch?.let { mismatch ->
+                    Surface(
+                        color = MaterialTheme.colorScheme.tertiaryContainer,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(Modifier.padding(horizontal = 14.dp, vertical = 8.dp)) {
+                            Text(
+                                "这台地址现在连到的是另一台电脑",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onTertiaryContainer,
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                "之前记住的是 ${state.previousAuthority.orEmpty()}，" +
+                                    "现在是 ${mismatch.authority}（指纹 ${mismatch.fingerprint}）。" +
+                                    "如果是你重装了电脑端，点「接受」即可；否则请先查清这台机器是谁。",
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onTertiaryContainer,
+                            )
+                            Row {
+                                TextButton(onClick = onAcceptIdentity) {
+                                    Text("接受新电脑", fontSize = 11.sp)
+                                }
+                                TextButton(onClick = onRejectIdentity) {
+                                    Text("先不认", fontSize = 11.sp)
+                                }
+                            }
+                        }
+                    }
+                }
+
                 if (state.error != null) {
                     Surface(color = MaterialTheme.colorScheme.errorContainer, modifier = Modifier.fillMaxWidth()) {
                         Row(
@@ -1426,15 +1500,123 @@ private fun MessageBubble(message: ChatMessage, fontSize: TextUnit, fontChoice: 
             }
 
             // Assistant prose is Markdown, exactly like the desktop GUI renders it.
-            Role.ASSISTANT -> Box(Modifier.fillMaxWidth().padding(end = 8.dp)) {
+            Role.ASSISTANT -> Column(Modifier.fillMaxWidth().padding(end = 8.dp)) {
                 MarkdownView(
                     source = message.text,
                     fontSize = fontSize,
                     color = MaterialTheme.colorScheme.onSurface,
                     accent = MaterialTheme.colorScheme.primary,
                 )
+                // The tools this turn used, under the message that used them. The desktop GUI
+                // shows the arguments and the output; without them the phone cannot tell what
+                // the agent actually did.
+                if (message.tools.isNotEmpty()) {
+                    Spacer(Modifier.height(6.dp))
+                    ToolCallList(message.tools)
+                }
             }
         }
+    }
+}
+
+/**
+ * The tool calls of one turn.
+ *
+ * Collapsed by default: a turn can run dozens of tools, and expanding them all would bury the
+ * answer. Each row shows the tool name and what it was working on; tapping opens the arguments
+ * and the output.
+ */
+@Composable
+private fun ToolCallList(tools: List<com.dsh.remote.toolcalls.ToolCallRecord>) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        for (tool in tools) {
+            var expanded by rememberSaveable(tool.callId) { mutableStateOf(false) }
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                shape = RoundedCornerShape(8.dp),
+                modifier = Modifier.fillMaxWidth().clickable { expanded = !expanded },
+            ) {
+                Column(Modifier.padding(horizontal = 10.dp, vertical = 7.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        val status = when {
+                            !tool.hasResult -> "运行中"
+                            tool.isError -> "失败"
+                            else -> "完成"
+                        }
+                        Text(
+                            tool.name.ifBlank { "工具" },
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (tool.isError) MaterialTheme.colorScheme.error
+                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            status,
+                            fontSize = 10.sp,
+                            color = if (tool.isError) MaterialTheme.colorScheme.error
+                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            tool.summary,
+                            fontSize = 10.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Text(
+                            if (expanded) "收起" else "展开",
+                            fontSize = 10.sp,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                    if (expanded) {
+                        if (tool.argumentsJson.isNotBlank()) {
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                "参数",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            ToolCodeBlock(tool.prettyArguments)
+                        }
+                        if (tool.hasResult) {
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                "输出",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            ToolCodeBlock(tool.resultText)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** Monospace block for tool arguments and output; long content scrolls inside the row. */
+@Composable
+private fun ToolCodeBlock(content: String) {
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        shape = RoundedCornerShape(6.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Text(
+            content,
+            fontSize = 10.sp,
+            fontFamily = FontFamily.Monospace,
+            modifier = Modifier
+                .heightIn(max = 260.dp)
+                .verticalScroll(rememberScrollState())
+                .padding(8.dp),
+        )
     }
 }
 

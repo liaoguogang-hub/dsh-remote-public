@@ -344,8 +344,29 @@ class DshClient {
      * instead of hanging. This is deliberately a raw Socket, never an OkHttp call, so the budget
      * is honoured exactly — `retryOnConnectionFailure` would multiply it several times over.
      */
-    suspend fun reachable(base: String, timeoutMs: Int = ProbeTimeoutMs): Boolean = withContext(Dispatchers.IO) {
-        val uri = runCatching { java.net.URI(normalizeBase(base)) }.getOrNull() ?: return@withContext false
+    /**
+     * Ask the bridge who it is.
+     *
+     * `/_dsh-remote/health` is an unauthenticated endpoint the desktop plugin serves; its
+     * `authority` field is the host:port that issued the launch token — the same value embedded
+     * in the token payload. That is what the app pins, so a URL that later reaches a DIFFERENT
+     * Host is caught instead of being trusted silently.
+     *
+     * Returns null when the endpoint is absent (an older bridge) or answers with something else.
+     * A null is NOT a failure to connect: it only means the identity cannot be pinned.
+     */
+    suspend fun hostAuthority(base: String): String? = withContext(Dispatchers.IO) {
+        val url = normalizeBase(base) + "/_dsh-remote/health"
+        val req = Request.Builder().url(url).get().header("ngrok-skip-browser-warning", "1").build()
+        runCatching {
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                HostIdentityPolicy.authorityFromHealth(resp.body?.string())
+            }
+        }.getOrNull()
+    }
+
+    suspend fun reachable(base: String, timeoutMs: Int = ProbeTimeoutMs): Boolean = withContext(Dispatchers.IO) {        val uri = runCatching { java.net.URI(normalizeBase(base)) }.getOrNull() ?: return@withContext false
         val host = uri.host ?: return@withContext false
         val port = if (uri.port > 0) uri.port else if (uri.scheme == "https") 443 else 80
         runCatching {

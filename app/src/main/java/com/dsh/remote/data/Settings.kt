@@ -57,6 +57,39 @@ class Settings(context: Context) {
     fun clearCookie() = prefs.edit().remove(KEY_COOKIE).remove(KEY_COOKIE_URL).apply()
 
     /**
+     * The authority (host:port) of the Host this address was last seen talking to.
+     *
+     * Keyed by the normalized address, because one phone legitimately talks to several Hosts:
+     * the LAN bridge and the public tunnel are usually the same computer but can be different
+     * ones, and the tunnel URL may be handed to a different machine later.
+     *
+     * Read by [com.dsh.remote.net.HostIdentityPolicy] to decide whether a Host is one the user
+     * already approved. `null` means "never seen", which is not the same as "changed".
+     */
+    fun pinnedAuthority(url: String): String? =
+        prefs.getString(keyPin(normalize(url)), null)?.takeIf { it.isNotBlank() }
+
+    /** Remember the Host that answered at this address. */
+    fun pinAuthority(url: String, authority: String) {
+        if (authority.isBlank()) return
+        prefs.edit().putString(keyPin(normalize(url)), authority).apply()
+    }
+
+    /** Forget a pin — used when the user explicitly accepts a different Host. */
+    fun unpinAuthority(url: String) {
+        prefs.edit().remove(keyPin(normalize(url))).apply()
+    }
+
+    /** Every address we have pinned, for the "forget this computer" list. */
+    fun pinnedAuthorities(): Map<String, String> {
+        val out = mutableMapOf<String, String>()
+        for ((k, v) in prefs.all) {
+            if (k.startsWith(PIN_PREFIX) && v is String && v.isNotBlank()) out[k.removePrefix(PIN_PREFIX)] = v
+        }
+        return out
+    }
+
+    /**
      * Manually pasted cookie. DSH caps a signed cookie at 30 days, so once a month the old one
      * stops working. Pasting a freshly minted value here renews the login without rebuilding the
      * APK. Empty means "use the automatic path" (seeded cookie, stored cookie, then launch token).
@@ -115,6 +148,8 @@ class Settings(context: Context) {
 
     private fun keyToken(mode: ConnectMode) = "token_" + mode.name.lowercase()
 
+    private fun keyPin(url: String) = PIN_PREFIX + url
+
     private fun defaultUrl(mode: ConnectMode) = when (mode) {
         ConnectMode.Lan -> DshDefaults.LAN_URL
         ConnectMode.Tunnel -> DshDefaults.TUNNEL_URL
@@ -168,5 +203,7 @@ class Settings(context: Context) {
         const val KEY_SESSION_ARCHIVED = "session_archived_filter"
         const val KEY_CUSTOM_HISTORY = "custom_url_history"
         const val HISTORY_LIMIT = 8
+        /** Prefix for the per-address Host identity pins. */
+        const val PIN_PREFIX = "pin_authority_"
     }
 }

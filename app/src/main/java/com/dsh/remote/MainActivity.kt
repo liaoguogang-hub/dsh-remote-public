@@ -143,6 +143,9 @@ class MainActivity : ComponentActivity() {
                             onSessionRename = viewModel::renameSession,
                             onOpenHelp = viewModel::openHelp,
                             onScanQr = launchScan,
+                            onAcceptIdentity = viewModel::acceptIdentityChange,
+                            onRejectIdentity = viewModel::rejectIdentityChange,
+                            onDismissRouteNotice = viewModel::dismissRouteNotice,
                         )
                     }
                 }

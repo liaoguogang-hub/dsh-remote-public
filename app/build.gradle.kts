@@ -8,8 +8,8 @@ plugins {
 //   * the in-APK versionName (shown in Android's app info and in the app's settings sheet)
 //   * the dist artifact name (DSH-Remote-v<version>.apk)
 // stay in sync by construction —the copy task below derives the file name from it.
-val appVersion = "4.25.4"
-val appVersionCode = 91
+val appVersion = "4.26.0"
+val appVersionCode = 93
 
 android {
     // The R class lives in `com.dsh.remote`; the applicationId below is what makes this build
@@ -82,6 +82,12 @@ dependencies {
 
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+
+    // JVM unit tests. `org.json` is needed because the production code parses JSON with
+    // org.json (the Android stub throws "not mocked" in unit tests); the pinned version is the
+    // one already in the local Gradle cache so `--offline` builds work.
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20231013")
 }
 
 // Publish the release APK under a name derived from versionName, so the artifact can never
