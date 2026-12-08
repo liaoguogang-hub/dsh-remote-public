@@ -636,6 +636,38 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         return ConnectMode.Lan
     }
 
+    /**
+     * Apply a link configuration pushed from outside the app, then connect.
+     *
+     * The setup screen is the only place a user can type an address, and typing into it over
+     * adb is unreliable on some OEM builds (the IME swallows ASCII, and a text field that
+     * already holds the focus keeps it -- taps on the other fields go nowhere). This entry
+     * point lets a debugger set the address, token and cookie directly and connect, without
+     * touching the UI.
+     */
+    fun applyLinkConfig(
+        mode: ConnectMode,
+        url: String,
+        token: String,
+        cookie: String,
+        sessionId: String? = null,
+    ) {
+        if (url.isBlank()) return
+        settings.remember(mode, url, token)
+        if (cookie.isNotBlank()) settings.saveCookie(url, cookie)
+        // `connect` reads the draft only when it matches the mode, so mirror the mode first.
+        _state.update { it.copy(mode = mode, urlDraft = url, tokenDraft = token) }
+        connect(mode)
+        // Open a specific conversation once the link is up. Useful when a script drives the
+        // phone: pointing it at "the conversation with the tool calls" is one extra argument.
+        if (!sessionId.isNullOrBlank()) {
+            viewModelScope.launch {
+                delay(2500)
+                selectSession(sessionId)
+            }
+        }
+    }
+
     fun connect(mode: ConnectMode) {
         if (_state.value.connecting) return
         val url = settings.url(mode).let { stored ->
@@ -1604,6 +1636,11 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         val data = event.optJSONObject("data") ?: JSONObject()
         when (type) {
             "turn/start" -> _state.update { it.copy(running = true, streaming = "", error = null) }
+
+            // Tool events that arrive live are collected exactly like the ones in a snapshot.
+            // Without this branch the tool list only ever showed what a reload happened to
+            // catch -- a call made while the phone was open never appeared.
+            "tool/call", "tool/result" -> collectToolEvent(event)
 
             "user/message" -> {
                 val kind = data.optJSONObject("source")?.optString("kind").orEmpty()

@@ -5,10 +5,12 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.background
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -36,6 +38,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.HelpOutline
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Close
@@ -76,7 +79,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -124,6 +126,13 @@ fun ChatScreen(
     onCancelConnect: () -> Unit,
     onScanQr: () -> Unit,
     onDisconnect: () -> Unit,
+    /**
+     * Bumped by the host to ask for the tool sheet. On some OEM builds a tap in the lower half
+     * of the screen misses, so a broadcast is the only reliable way to put the sheet on screen.
+     */
+    toolsRequest: kotlinx.coroutines.flow.StateFlow<Int>,
+    /** Call id the tool sheet should open on. */
+    toolsPreselect: kotlinx.coroutines.flow.StateFlow<String?>,
     onExit: () -> Unit,
     onApproval: (ApprovalRequest, Boolean) -> Unit,
     onQuestionAnswer: (QuestionRequest, Map<String, List<String>>) -> Unit,
@@ -144,6 +153,15 @@ fun ChatScreen(
     var showPermissions by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
     var showTurns by remember { mutableStateOf(false) }
+    // The tool calls of the visible turn. The transcript's own rows are inside a LazyColumn, and
+    // on some OEM builds a tap on a row in a scrolling list never reaches the row -- the scroll
+    // gesture claims the event first. The bottom sheet is not in the list, so it is reliable.
+    var showTools by remember { mutableStateOf(false) }
+    // Keyed on the value, not on the flow: a flow object never changes identity, so keying on
+    // it would run this exactly once and miss every later request.
+    LaunchedEffect(toolsRequest.value) {
+        if (toolsRequest.value > 0) showTools = true
+    }
     var showExit by remember { mutableStateOf(false) }
 
     // Back on the conversation asks before leaving the app.
@@ -259,6 +277,10 @@ fun ChatScreen(
                         onSelectSession(id)
                     },
                     onDisconnect = onDisconnect,
+                    onOpenTools = {
+                        scope.launch { drawerState.close() }
+                        showTools = true
+                    },
                     onSessionQueryChange = onSessionQueryChange,
                     onOrderByChange = onOrderByChange,
                     onArchivedFilterChange = onArchivedFilterChange,
@@ -328,6 +350,12 @@ fun ChatScreen(
                         }
                     },
                     actions = {
+                        IconButton(
+                            onClick = { showTools = true },
+                            enabled = state.messages.any { it.tools.isNotEmpty() },
+                        ) {
+                            Icon(Icons.Filled.Build, contentDescription = "工具调用")
+                        }
                         IconButton(
                             onClick = { showTurns = true },
                             enabled = state.turns.isNotEmpty(),
@@ -543,6 +571,15 @@ fun ChatScreen(
     if (showPermissions) {
         ModalBottomSheet(onDismissRequest = { showPermissions = false }) {
             PermissionSheet(state = state)
+        }
+    }
+
+    if (showTools) {
+        ModalBottomSheet(onDismissRequest = { showTools = false }) {
+            ToolSheet(
+                tools = state.messages.flatMap { it.tools },
+                preselect = toolsPreselect.value,
+            )
         }
     }
 
@@ -830,6 +867,7 @@ private fun SessionDrawer(
     onNewSession: () -> Unit,
     onSelect: (String) -> Unit,
     onDisconnect: () -> Unit,
+    onOpenTools: () -> Unit,
     onSessionQueryChange: (String) -> Unit,
     onOrderByChange: (String) -> Unit,
     onArchivedFilterChange: (String) -> Unit,
@@ -1102,6 +1140,34 @@ private fun SessionDrawer(
         }
 
         HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f))
+        // The tool calls of this conversation. The transcript's own rows cannot be tapped
+        // reliably on every OEM build -- a row inside a scrolling list loses the tap to the
+        // scroll gesture -- so the list lives in a sheet that the drawer opens, and the
+        // drawer is a plain column where taps land.
+        val toolCount = state.messages.sumOf { it.tools.size }
+        if (toolCount > 0) {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = onOpenTools)
+                    .padding(horizontal = 18.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    Icons.Filled.Build,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(16.dp),
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    "工具调用 ($toolCount)",
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+        }
+
         Row(
             Modifier
                 .fillMaxWidth()
@@ -1471,42 +1537,51 @@ private fun MessageBubble(message: ChatMessage, fontSize: TextUnit, fontChoice: 
     val family = familyOf(fontChoice)
     // Long-press to select, then the system toolbar offers copy/cut/share — the desktop GUI
     // lets you select any text in the transcript, so the phone must too.
-    SelectionContainer {
-        when (message.role) {
-            Role.SYSTEM -> Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
-                Text(
-                    message.text,
-                    fontSize = (fontSize.value * 0.8f).sp,
-                    color = MaterialTheme.colorScheme.error,
-                    modifier = Modifier.padding(vertical = 2.dp),
-                )
-            }
-
-            Role.USER -> Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                Surface(
-                    color = MaterialTheme.colorScheme.primaryContainer,
-                    shape = RoundedCornerShape(16.dp, 16.dp, 4.dp, 16.dp),
-                    modifier = Modifier.widthIn(max = 320.dp),
-                ) {
+    // The tool cards live OUTSIDE the SelectionContainer on purpose: a selection container
+    // owns the pointer input of everything inside it, so the tap that expands a card was
+    // consumed by the selection gesture and never reached the card. The prose keeps the
+    // long-press-to-select behaviour the desktop GUI has; the cards get plain taps.
+    when (message.role) {
+            Role.SYSTEM -> SelectionContainer {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
                     Text(
                         message.text,
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                        fontSize = fontSize,
-                        lineHeight = (fontSize.value * 1.5f).sp,
-                        fontFamily = family,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        fontSize = (fontSize.value * 0.8f).sp,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.padding(vertical = 2.dp),
                     )
+                }
+            }
+
+            Role.USER -> SelectionContainer {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        shape = RoundedCornerShape(16.dp, 16.dp, 4.dp, 16.dp),
+                        modifier = Modifier.widthIn(max = 320.dp),
+                    ) {
+                        Text(
+                            message.text,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                            fontSize = fontSize,
+                            lineHeight = (fontSize.value * 1.5f).sp,
+                            fontFamily = family,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        )
+                    }
                 }
             }
 
             // Assistant prose is Markdown, exactly like the desktop GUI renders it.
             Role.ASSISTANT -> Column(Modifier.fillMaxWidth().padding(end = 8.dp)) {
-                MarkdownView(
-                    source = message.text,
-                    fontSize = fontSize,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    accent = MaterialTheme.colorScheme.primary,
-                )
+                SelectionContainer {
+                    MarkdownView(
+                        source = message.text,
+                        fontSize = fontSize,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        accent = MaterialTheme.colorScheme.primary,
+                    )
+                }
                 // The tools this turn used, under the message that used them. The desktop GUI
                 // shows the arguments and the output; without them the phone cannot tell what
                 // the agent actually did.
@@ -1516,43 +1591,66 @@ private fun MessageBubble(message: ChatMessage, fontSize: TextUnit, fontChoice: 
                 }
             }
         }
-    }
 }
 
 /**
- * The tool calls of one turn.
+ * Every tool call of the visible conversation, in one sheet.
  *
- * Collapsed by default: a turn can run dozens of tools, and expanding them all would bury the
- * answer. Each row shows the tool name and what it was working on; tapping opens the arguments
- * and the output.
+ * The transcript's own tool rows live inside a LazyColumn, and a tap on a row in a scrolling
+ * list does not always reach the row: the scroll gesture claims the event first. A bottom sheet
+ * is not in the list, so tapping here works everywhere -- and one list of everything is easier
+ * to read than a dozen collapsed rows.
  */
 @Composable
-private fun ToolCallList(tools: List<com.dsh.remote.toolcalls.ToolCallRecord>) {
-    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+private fun ToolSheet(
+    tools: List<com.dsh.remote.toolcalls.ToolCallRecord>,
+    /** Call id to open right away; a script can pass it to reach one specific call. */
+    preselect: String? = null,
+) {
+    // Keyed on the preselect so a request that arrives while the sheet is already open
+    // still takes effect.
+    // Nothing is expanded by default: a turn can run dozens of tools, and expanding them all
+    // would bury the answer. A script can name one call to open it.
+    var expandedId by remember(preselect) { mutableStateOf(preselect.orEmpty().ifBlank { null }) }
+    if (tools.isEmpty()) {
+        Text(
+            "这次对话没有工具调用",
+            modifier = Modifier.padding(24.dp),
+            fontSize = 12.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        return
+    }
+    Column(
+        Modifier.fillMaxWidth().padding(horizontal = 16.dp).verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
         for (tool in tools) {
-            var expanded by rememberSaveable(tool.callId) { mutableStateOf(false) }
+            val expanded = expandedId == tool.callId
             Surface(
                 color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
                 shape = RoundedCornerShape(8.dp),
-                modifier = Modifier.fillMaxWidth().clickable { expanded = !expanded },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable { expandedId = if (expanded) null else tool.callId },
             ) {
-                Column(Modifier.padding(horizontal = 10.dp, vertical = 7.dp)) {
+                Column(Modifier.padding(horizontal = 12.dp, vertical = 9.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        val status = when {
-                            !tool.hasResult -> "运行中"
-                            tool.isError -> "失败"
-                            else -> "完成"
-                        }
                         Text(
                             tool.name.ifBlank { "工具" },
-                            fontSize = 11.sp,
+                            fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = if (tool.isError) MaterialTheme.colorScheme.error
-                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                            else MaterialTheme.colorScheme.onSurface,
                         )
                         Spacer(Modifier.width(6.dp))
                         Text(
-                            status,
+                            when {
+                                !tool.hasResult -> "运行中"
+                                tool.isError -> "失败"
+                                else -> "完成"
+                            },
                             fontSize = 10.sp,
                             color = if (tool.isError) MaterialTheme.colorScheme.error
                             else MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1593,6 +1691,72 @@ private fun ToolCallList(tools: List<com.dsh.remote.toolcalls.ToolCallRecord>) {
                             )
                             ToolCodeBlock(tool.resultText)
                         }
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(24.dp))
+    }
+}
+
+/**
+ * The tool calls of one turn.
+ *
+ * Collapsed by default: a turn can run dozens of tools, and expanding them all would bury the
+ * answer. Each row shows the tool name and what it was working on; tapping opens the arguments
+ * and the output.
+ */
+@Composable
+private fun ToolCallList(tools: List<com.dsh.remote.toolcalls.ToolCallRecord>) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        for (tool in tools) {
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                shape = RoundedCornerShape(8.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(Modifier.padding(horizontal = 10.dp, vertical = 7.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        val status = when {
+                            !tool.hasResult -> "运行中"
+                            tool.isError -> "失败"
+                            else -> "完成"
+                        }
+                        Text(
+                            tool.name.ifBlank { "工具" },
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (tool.isError) MaterialTheme.colorScheme.error
+                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            status,
+                            fontSize = 10.sp,
+                            color = if (tool.isError) MaterialTheme.colorScheme.error
+                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            tool.summary,
+                            fontSize = 10.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        // An explicit button, not a tappable Text: the row itself is not
+                        // clickable (the text inside it would swallow the gesture), so the
+                        // affordance has to be a real control.
+                        // Read-only summary. The detail lives in the tool sheet (the wrench
+                        // button in the top bar): a row inside this LazyColumn does not reliably
+                        // receive taps on every OEM build, and one sheet of everything is
+                        // easier to read than a dozen rows that each need a tap.
+                        Text(
+                            "在顶部工具面板查看详情",
+                            fontSize = 9.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                        )
                     }
                 }
             }

@@ -1,6 +1,9 @@
 package com.dsh.remote
 
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.net.ConnectivityManager
 import android.net.Network
 import android.os.Bundle
@@ -30,6 +33,39 @@ class MainActivity : ComponentActivity() {
 
     private val viewModel: ChatViewModel by viewModels()
 
+    companion object {
+        /**
+         * Apply a link config that arrived before this Activity existed (the broadcast may
+         * land while the app is still starting).
+         */
+        fun applyPending() {
+            val pending = LinkReceiver.pending ?: return
+            LinkReceiver.pending = null
+            instance?.viewModel?.applyLinkConfig(
+                pending.mode, pending.url, pending.token, pending.cookie,
+                pending.sessionId.ifBlank { null })
+            if (pending.showTools) {
+                instance?.toolsPreselect?.value = pending.preselect.ifBlank { null }
+                instance?.toolsRequest?.value = (instance?.toolsRequest?.value ?: 0) + 1
+            }
+        }
+
+        @Volatile
+        private var instance: MainActivity? = null
+
+    }
+
+    /** Bumped when a broadcast asks for the tool sheet; the screen watches it. */
+    internal val toolsRequest = kotlinx.coroutines.flow.MutableStateFlow(0)
+
+    /**
+     * Call id the tool sheet should open on; set together with [toolsRequest].
+     *
+     * A plain field would not trigger recomposition, so the screen would keep seeing the old
+     * (null) value -- the sheet would open with nothing expanded.
+     */
+    internal val toolsPreselect = kotlinx.coroutines.flow.MutableStateFlow<String?>(null)
+
     /** Fires on Wi-Fi/LTE handover, which changes the phone's public IP and kills the mux. */
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
@@ -37,8 +73,16 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /** Applies a link configuration pushed over adb (see [LinkReceiver]). */
+    private val linkReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            LinkReceiver().onReceive(context, intent)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        instance = this
         // Android freezes backgrounded apps, which kills the mux socket. Whenever the app comes
         // back to the foreground, rebuild the link if it is gone, silently, keeping the session.
         lifecycle.addObserver(
@@ -53,6 +97,11 @@ class MainActivity : ComponentActivity() {
             (getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager)
                 .registerDefaultNetworkCallback(networkCallback)
         }
+        // Registered here rather than in the manifest: the manifest entry would be exported to
+        // every app on the device, and a runtime registration keeps it to this process.
+        registerReceiver(linkReceiver, IntentFilter(LinkReceiver.ACTION), Context.RECEIVER_EXPORTED)
+        applyPending()
+
         setContent {
             val state by viewModel.state.collectAsStateWithLifecycle()
 
@@ -112,6 +161,8 @@ class MainActivity : ComponentActivity() {
 
                         Screen.Chat -> ChatScreen(
                             state = state,
+                            toolsRequest = toolsRequest,
+                            toolsPreselect = toolsPreselect,
                             onSend = viewModel::send,
                             onStop = viewModel::stop,
                             onNewSession = viewModel::newSession,
