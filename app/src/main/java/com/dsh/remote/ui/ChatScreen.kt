@@ -274,7 +274,11 @@ fun ChatScreen(
                     title = {
                         Column {
                             Text(
-                                text = state.sessionTitle.ifBlank { "新对话" },
+                                // 新对话 is for a Session with no prompt yet; an untitled one that
+                                // has history is 未命名对话.
+                                text = state.sessionTitle.ifBlank {
+                                    if (state.messages.isEmpty()) "新对话" else "未命名对话"
+                                },
                                 fontSize = 15.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 maxLines = 1,
@@ -956,7 +960,9 @@ private fun SessionDrawer(
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(
-                                text = row.title,
+                                // An unprojected title is still a real conversation: say so
+                                // plainly instead of calling every one of them 新对话.
+                                text = row.title.ifBlank { "未命名对话" },
                                 fontSize = 13.sp,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,

@@ -214,6 +214,9 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
 
         /** Budget for the LAN subnet scan, spent OUTSIDE the connect budget. */
         const val LAN_DISCOVER_BUDGET_MS = 12_000L
+
+        /** How many untitled rows one pass may resolve (a latency cap, not a correctness one). */
+        const val TITLE_HYDRATE_MAX = 40
     }
 
     /** Debounced `session/search` for the drawer query. */
@@ -326,7 +329,12 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             if (id.isEmpty()) return@mapNotNull null
             SessionRow(
                 id = id,
-                title = o.optString("title"),
+                // Older builds persisted their own placeholder text as if it were a title
+                // ("新对话", and later "未命名对话"). Read back verbatim it is indistinguishable
+                // from a real title, so hydrateTitles() would never look the real one up and the
+                // placeholder would survive every cold start. Map it back to empty, which is what
+                // "title unknown" means.
+                title = o.optString("title").let { if (it == "新对话" || it == "未命名对话") "" else it },
                 running = o.optBoolean("running"),
                 updatedAt = o.optLong("updatedAt"),
                 cwd = o.optString("cwd"),
@@ -1577,11 +1585,18 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 val title = values?.optString("title").orEmpty()
                 rows += SessionRow(
                     id = id,
-                    title = if (title == "null" || title.isEmpty()) "新对话" else title,
+                    // Empty means "the host did not project a title into the list", NOT
+                    // "this conversation is untitled": session/list answers with an empty
+                    // projection block whenever the projection cache has not materialised the
+                    // row yet. Rendering that as 新对话 turned the drawer into a wall of them.
+                    // hydrateTitles() fills the real titles in behind this paint.
+                    title = if (title == "null" || title.isEmpty()) "" else title,
                     running = row.optBoolean("running", false),
                     updatedAt = row.optLong("updatedAt", 0L),
                     cwd = row.optString("cwd").orEmpty(),
-                    blank = row.optBoolean("blank", false),
+                    // The list row's blank flag disagrees with the projection's durable one;
+                    // the projection wins when present.
+                    blank = row.optBoolean("blank", false) || isBlankProjection(values),
                     origin = row.optString("origin").orEmpty(),
                 )
                 // Keep the active session's live metadata in sync.
@@ -1614,6 +1629,8 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             }
             _state.update { it.copy(sessions = visible) }
             recomputeSessionList()
+            // Fill in whatever the list refused to project, after the first paint.
+            viewModelScope.launch { runCatching { hydrateTitles(visible) } }
             // Mirror for the next cold start: the list is ~773 KB over the wire, so rendering
             // the previous copy first is what makes reopening feel instant.
             runCatching {
@@ -1633,6 +1650,60 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
     }
+
+    /**
+     * Recover titles the list response omitted, via session/projections.
+     *
+     * That endpoint reads the Session's own log and always returns the current title, whether
+     * or not the listing cache had it. One round trip per row, so this walks only rows still
+     * unknown, newest first, and stops after TITLE_HYDRATE_MAX. Known titles are never
+     * re-fetched, so it settles to zero extra calls.
+     */
+    private suspend fun hydrateTitles(rows: List<SessionRow>) {
+        val missing = rows.filter { it.title.isEmpty() }.take(TITLE_HYDRATE_MAX)
+        if (missing.isEmpty()) return
+        val found = mutableMapOf<String, String>()
+        for (row in missing) {
+            if (!client.isConnected()) break
+            val title = runCatching {
+                client.rpc("session/projections", JSONObject().put("request", JSONObject().put("sessionId", row.id)))
+                    .let { projectionValues(it) }
+                    ?.optString("title").orEmpty()
+            }.getOrDefault("")
+            if (title.isNotEmpty() && title != "null") found[row.id] = title
+        }
+        if (found.isEmpty()) return
+        _state.update { s ->
+            s.copy(sessions = s.sessions.map { row ->
+                val fresh = found[row.id] ?: return@map row
+                row.copy(title = fresh)
+            })
+        }
+        recomputeSessionList()
+        // Keep the cold-start mirror in step.
+        runCatching {
+            val arr = JSONArray()
+            _state.value.sessions.forEach { row ->
+                arr.put(JSONObject().apply {
+                    put("id", row.id)
+                    put("title", row.title)
+                    put("running", row.running)
+                    put("updatedAt", row.updatedAt)
+                    put("cwd", row.cwd)
+                    put("blank", row.blank)
+                    put("origin", row.origin)
+                })
+            }
+            cache.saveSessions(arr)
+        }
+    }
+
+    /**
+     * Whether a projection block says this Session holds no turn at all
+     * (sessionListMetadata.blank). A missing block proves nothing and must not hide a row.
+     */
+    private fun isBlankProjection(values: JSONObject?): Boolean =
+        values?.optJSONObject("sessionListMetadata")?.optBoolean("blank", false) == true
 
     private fun refreshSessionsQuietly() {
         viewModelScope.launch { runCatching { refreshSessionsNow() } }
@@ -1676,9 +1747,12 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun deriveSessionList(s: ChatUiState): List<SessionRow> {
-        // The desktop sidebar hides subagent sessions (they belong to their parent session).
+        // Match the desktop sidebar on all three of its rules: subagent Sessions belong to their
+        // parent, blank Sessions are not conversations, and the archived filter decides the rest.
+        // Blank matters here specifically because the list response cannot flag them reliably --
+        // hydrateTitles() fills that in, and rows it proves empty drop out on the next recompute.
         var rows = s.sessions.filter { row ->
-            row.origin != "subagent" && when (s.archivedFilter) {
+            row.origin != "subagent" && !row.blank && when (s.archivedFilter) {
                 "show" -> true
                 "only" -> row.id in s.archived
                 else -> row.id !in s.archived
@@ -1747,7 +1821,9 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Archive or restore one Session; both are Workspace-scoped Host writes. */
     fun setSessionArchived(sessionId: String, archived: Boolean) {
-        val workspace = _state.value.workspaces.firstOrNull() ?: return
+        // Workspace-scoped endpoint: name the workspace that actually accounts for this row.
+        val workspace = _state.value.workspaces.firstOrNull { sessionId in it.sessionIds }
+            ?: _state.value.workspaces.firstOrNull() ?: return
         // The Host refuses to archive the Session it currently has open; say so in Chinese rather
         // than forwarding its English RPC error.
         if (archived && sessionId == _state.value.sessionId) {
@@ -1906,10 +1982,17 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
      * Creating through `workspaceId` (not `cwd`) is what makes the session accounted to that
      * workspace — verified against a live Host: it is the only way a phone-created session
      * shows up in the desktop sidebar. `cwd` creates an orphan the desktop never displays.
+     *
+     * WHICH workspace matters as much as passing one: workspaces.firstOrNull() was arbitrary,
+     * so on a machine with several workspaces every phone-created conversation landed in
+     * whichever one happened to be first while the desktop user was looking at another. The
+     * row existed, but under a group the user was not looking at -- which reads as "the
+     * desktop cannot see my phone chats". The new Session now joins the workspace that
+     * accounts for the open Session, then a path match on cwd, then the first one.
      */
     private suspend fun createSession(): String {
         val request = JSONObject()
-        val workspace = _state.value.workspaces.firstOrNull()
+        val workspace = workspaceForNewSession()
         if (workspace != null) {
             request.put("workspaceId", workspace.id)
         } else if (_state.value.cwd.isNotEmpty()) {
@@ -1919,6 +2002,26 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         val id = created.optString("sessionId")
         if (id.isEmpty()) throw IllegalStateException("Host 未返回会话 ID")
         return id
+    }
+
+    /**
+     * The Workspace a new Session should join: the one accounting for the open Session, else
+     * the one whose path matches the recorded cwd, else the first Workspace.
+     */
+    private fun workspaceForNewSession(): WorkspaceRow? {
+        val s = _state.value
+        val workspaces = s.workspaces
+        if (workspaces.isEmpty()) return null
+        val current = s.sessionId
+        if (current != null) {
+            workspaces.firstOrNull { current in it.sessionIds }?.let { return it }
+        }
+        val cwd = s.cwd.trimEnd('\\', '/')
+        if (cwd.isNotEmpty()) {
+            workspaces.firstOrNull { it.path.trimEnd('\\', '/').equals(cwd, ignoreCase = true) }
+                ?.let { return it }
+        }
+        return workspaces.firstOrNull()
     }
 
     fun selectModel(option: ModelOption) {
