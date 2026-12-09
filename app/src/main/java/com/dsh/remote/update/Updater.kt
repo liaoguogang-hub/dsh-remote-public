@@ -41,6 +41,18 @@ sealed class UpdateState {
  */
 class Updater(private val context: Context) {
 
+    private companion object {
+        /**
+         * Mirror for the APK, published alongside this project's releases.
+         *
+         * It exists because the download itself is the unreliable half of a GitHub-hosted
+         * update in mainland China: the API answers, the asset redirect does not. The file is
+         * byte-identical to the release asset and the digest check still runs, so this is a
+         * reachability fallback, not a trust decision.
+         */
+        const val MIRROR_BASE = "https://43.143.76.55:8443/apk/public/"
+    }
+
     private fun apkFile(version: String): File {
         val dir = File(context.cacheDir, "updates").apply { mkdirs() }
         return File(dir, "DSH-Remote-$version.apk")
@@ -83,12 +95,40 @@ class Updater(private val context: Context) {
         if (release.sha256.length != 64) {
             throw IllegalStateException("这个版本没有发布 SHA-256，无法校验，已拒绝安装")
         }
+        // GitHub first, then the mirror. api.github.com answers from most networks here, but
+        // github.com and objects.githubusercontent.com -- where the asset redirects to -- are
+        // frequently unreachable from mainland China and time out. The mirror carries the same
+        // bytes, and the digest below is what decides whether a download counts, so a fallback
+        // adds reachability without weakening the check.
+        var last: Throwable? = null
+        for (url in downloadUrls(release)) {
+            try {
+                return@withContext fetch(url, release, onProgress)
+            } catch (t: Throwable) {
+                last = t
+            }
+        }
+        throw last ?: IllegalStateException("APK 下载失败")
+    }
+
+    /** Where to try downloading [release] from, in order. */
+    private fun downloadUrls(release: ReleaseInfo): List<String> {
+        val mirrored = MIRROR_BASE + "DSH-Remote-v" + release.version.name + ".apk"
+        return listOf(release.url, mirrored).distinct()
+    }
+
+    /** One attempt: stream the file, verify it, and return it only when it checks out. */
+    private fun fetch(
+        url: String,
+        release: ReleaseInfo,
+        onProgress: (Long, Long) -> Unit,
+    ): File {
         val dest = apkFile(release.version.name)
         if (dest.exists()) dest.delete()
 
-        val conn = (URL(release.url).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 20_000
-            readTimeout = 60_000
+        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+            connectTimeout = 15_000
+            readTimeout = 30_000
             requestMethod = "GET"
             setRequestProperty("User-Agent", "DSH-Remote-Android")
             instanceFollowRedirects = true
@@ -122,7 +162,7 @@ class Updater(private val context: Context) {
                 dest.delete()
                 throw IllegalStateException("APK 大小不符（下载 $received，应为 ${release.bytes}）")
             }
-            dest
+            return dest
         } catch (t: Throwable) {
             runCatching { if (dest.exists()) dest.delete() }
             throw t

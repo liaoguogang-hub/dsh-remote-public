@@ -117,6 +117,16 @@ Release 里读真实的 versionCode：GitHub 不提供这个字段，而本项�
 
 同步更新 `README.md` 的下载区（版本号 + 下载 URL 两处）。
 
+**必须同时发镜像**（否则 App 能查到更新、却下载失败）：
+
+```bash
+./publish-mirror.sh --no-build
+```
+
+国内网络下 `api.github.com` 通、`github.com` 与 `objects.githubusercontent.com`（资产重定向的
+目标）经常超时。App 的下载顺序是 GitHub → 镜像，镜像字节与 release 资产完全一致，SHA-256
+校验照跑，所以镜像只解决「够不够得着」，不改变信任判断。脚本会自己比对两端 sha256。
+
 ### 发布后核对
 
 ```bash

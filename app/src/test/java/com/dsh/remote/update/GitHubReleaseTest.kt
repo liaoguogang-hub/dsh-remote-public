@@ -107,6 +107,40 @@ class GitHubReleaseTest {
         ReleaseInfo.fromGitHub(release(tag = "nightly"))
     }
 
+    // --- the note shown to the user --------------------------------------------------------
+
+    @Test
+    fun `the note skips the download block and headings`() {
+        val body = """
+            <!-- versionCode: 109 -->
+            ## ⬇️ 下载手机端 App
+
+            **[DSH-Remote-v4.29.0.apk](https://github.com/x/y/releases/download/v4.29.0/a.apk)** · 2.8 MB
+
+            ## 本版改进
+
+            **帮助页补上「怎么更新」**
+        """.trimIndent()
+        // The first prose line after the download block, with the emphasis markers stripped.
+        assertEquals("帮助页补上「怎么更新」", ReleaseInfo.summarize(body))
+    }
+
+    @Test
+    fun `the note strips markdown links down to their text`() {
+        val body = "见 [项目主页](https://example.com/x) 的说明"
+        assertEquals("见 项目主页 的说明", ReleaseInfo.summarize(body))
+    }
+
+    @Test
+    fun `a body with nothing but headings and links yields no note`() {
+        val body = listOf(
+            "## ⬇️ 下载",
+            "",
+            "**[a](https://github.com/x/y/releases/download/v1/a.apk)**",
+        ).joinToString("\n")
+        assertEquals("", ReleaseInfo.summarize(body))
+    }
+
     // --- versionCode marker ----------------------------------------------------------------
 
     @Test

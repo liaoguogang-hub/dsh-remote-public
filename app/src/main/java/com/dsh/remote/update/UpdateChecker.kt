@@ -46,6 +46,38 @@ data class ReleaseInfo(
             VERSION_CODE_MARKER.find(body)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
 
         /**
+         * The most useful single line of a release body.
+         *
+         * Releases are written as Markdown with a download block on top, so the first line is
+         * usually `## ⬇️ 下载手机端 App` -- worthless in a settings row. This walks the body
+         * looking for the first prose line that is not a heading, not a link, not a table and
+         * not part of the download block, and returns it. Empty when there is nothing suitable,
+         * in which case the UI simply shows no note.
+         */
+        internal fun summarize(body: String): String {
+            val markerFree = VERSION_CODE_MARKER.replace(body, "")
+            for (raw in markerFree.lineSequence()) {
+                val line = raw.trim()
+                if (line.isEmpty()) continue
+                if (line.startsWith("#")) continue              // heading
+                if (line.startsWith("**[")) continue           // the download link line
+                if (line.startsWith("|")) continue             // table
+                if (line.startsWith("```")) continue           // code fence
+                if (line.startsWith(">")) continue             // quote
+                if (line.startsWith("---")) continue           // rule
+                if (line.contains("releases/download/")) continue
+                if (line.startsWith("- ") || line.startsWith("* ")) continue
+                val cleaned = line
+                    .replace(Regex("\\[([^]]*)]\\([^)]*\\)"), "$1")  // [text](url) -> text
+                    .replace(Regex("\\*\\*"), "")
+                    .trim()
+                if (cleaned.length < 4) continue
+                return cleaned.take(120)
+            }
+            return ""
+        }
+
+        /**
          * Parse one GitHub release.
          *
          * A missing required field is a hard failure, so a malformed release can never be
@@ -86,8 +118,10 @@ data class ReleaseInfo(
                 url = url,
                 sha256 = sha,
                 bytes = asset.optLong("size", -1L),
-                // The marker is metadata for the updater, not something to show a user.
-                notes = VERSION_CODE_MARKER.replace(body, "").trim().take(600),
+                // One readable line, not the release body. The body is a full changelog with
+                // headings, links and a download block; pasting its first 600 characters into a
+                // settings row showed the user raw Markdown.
+                notes = summarize(body),
                 releasedAt = root.optString("published_at"),
             ).also { release ->
                 require(release.url.isNotBlank()) { "APK 资产没有下载地址" }
