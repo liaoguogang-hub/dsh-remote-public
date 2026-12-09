@@ -150,10 +150,25 @@ fun HelpScreen(onBack: () -> Unit) {
 
             Spacer(Modifier.height(18.dp))
 
+            SectionTitle("怎么更新")
+            Numbered(1, "打开设置", "右上角齿轮。")
+            Numbered(2, "点「当前连接」右边的「检查更新」", "在那张卡片的右上角，蓝色文字。")
+            Numbered(3, "按提示点下去", "查到新版本就直接下载，下完再点一次安装。")
+            Paragraph(
+                "更新包从本项目的 GitHub Releases 下载，并在安装前逐字节校验 SHA-256——" +
+                "不匹配的文件不会被交给你安装。第一次装的时候系统会要求允许「安装未知应用」，" +
+                "那是 Android 的规矩，允许一次即可。"
+            )
+            Paragraph("如果显示「检查失败」，多半是当前网络到不了 GitHub，换个网络再点一次。")
+
+            Spacer(Modifier.height(18.dp))
+
             SectionTitle("常见问题")
             Faq("一直显示「同步中」", "确认电脑端进程还在、手机和电脑在同一 WiFi，然后下拉重试。")
             Faq("提示 401 / 凭据失效", "点右上角扫码重新配对，10 秒即可。")
             Faq("二维码扫不出来", "同一 WiFi 下再试；或把 connect.cmd 打印的地址和 Cookie 手动填进设置页。")
+            Faq("检查更新失败", "到不了 GitHub 就会这样，换网络重试；或直接去项目主页下载。")
+            Faq("下载完装不上", "系统会拦一次「安装未知应用」，允许给 DSH Remote 之后就能装。")
 
             Spacer(Modifier.height(24.dp))
         }
