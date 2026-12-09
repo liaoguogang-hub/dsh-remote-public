@@ -2511,7 +2511,15 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     fun installDownloadedUpdate() {
         val ready = (_state.value.update as? com.dsh.remote.update.UpdateState.ReadyToInstall) ?: return
         if (!updater.canInstall()) {
+            // Say why nothing installed. Opening the settings screen alone left the user staring
+            // at an unchanged pill, which reads as "the button does nothing".
             updater.openInstallPermissionSettings()
+            _state.update {
+                it.copy(
+                    update = com.dsh.remote.update.UpdateState.Failed(
+                        "需要允许「安装未知应用」，授权后回来再点一次"),
+                )
+            }
             return
         }
         runCatching { updater.install(ready.apk) }.onFailure { t ->
