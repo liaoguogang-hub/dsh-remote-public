@@ -41,7 +41,7 @@ sealed class UpdateState {
  */
 class Updater(private val context: Context) {
 
-    private companion object {
+    internal companion object {
         /**
          * Mirror for the APK, published alongside this project's releases.
          *
@@ -51,6 +51,16 @@ class Updater(private val context: Context) {
          * reachability fallback, not a trust decision.
          */
         const val MIRROR_BASE = "https://43.143.76.55:8443/apk/public/"
+
+        /**
+         * The ordered list of URLs to try for one release.
+         *
+         * Pure so the order is unit-testable without an Android Context: getting it backwards
+         * would send every check through the mirror first, which is the slower and less
+         * authoritative half.
+         */
+        internal fun downloadOrder(githubUrl: String, version: String): List<String> =
+            listOf(githubUrl, MIRROR_BASE + "DSH-Remote-v" + version + ".apk").distinct()
     }
 
     private fun apkFile(version: String): File {
@@ -112,10 +122,8 @@ class Updater(private val context: Context) {
     }
 
     /** Where to try downloading [release] from, in order. */
-    private fun downloadUrls(release: ReleaseInfo): List<String> {
-        val mirrored = MIRROR_BASE + "DSH-Remote-v" + release.version.name + ".apk"
-        return listOf(release.url, mirrored).distinct()
-    }
+    internal fun downloadUrls(release: ReleaseInfo): List<String> =
+        downloadOrder(release.url, release.version.name)
 
     /** One attempt: stream the file, verify it, and return it only when it checks out. */
     private fun fetch(

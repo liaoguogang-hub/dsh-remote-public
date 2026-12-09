@@ -107,6 +107,33 @@ class GitHubReleaseTest {
         ReleaseInfo.fromGitHub(release(tag = "nightly"))
     }
 
+    // --- download fallback ----------------------------------------------------------------
+
+    @Test
+    fun `github is tried before the mirror`() {
+        // Order matters: the release URL is the source of truth and the mirror is only a
+        // reachability fallback, so the mirror must never be attempted first.
+        val urls = Updater.downloadOrder(
+            "https://github.com/o/r/releases/download/v4.30.0/DSH-Remote-v4.30.0.apk",
+            "4.30.0",
+        )
+        assertEquals(2, urls.size)
+        assertTrue(urls[0].startsWith("https://github.com/"))
+        assertEquals(
+            "https://43.143.76.55:8443/apk/public/DSH-Remote-v4.30.0.apk",
+            urls[1],
+        )
+    }
+
+    @Test
+    fun `the mirror url is built from the version name`() {
+        val urls = Updater.downloadOrder("https://x/a.apk", "9.8.7")
+        assertEquals(
+            "https://43.143.76.55:8443/apk/public/DSH-Remote-v9.8.7.apk",
+            urls[1],
+        )
+    }
+
     // --- the note shown to the user --------------------------------------------------------
 
     @Test
