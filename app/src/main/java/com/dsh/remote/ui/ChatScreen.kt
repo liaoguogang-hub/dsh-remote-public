@@ -61,6 +61,7 @@ import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.ModalDrawerSheet
@@ -126,6 +127,9 @@ fun ChatScreen(
     onCancelConnect: () -> Unit,
     onScanQr: () -> Unit,
     onDisconnect: () -> Unit,
+    onCheckUpdate: () -> Unit,
+    onDownloadUpdate: () -> Unit,
+    onInstallUpdate: () -> Unit,
     /**
      * Bumped by the host to ask for the tool sheet. On some OEM builds a tap in the lower half
      * of the screen misses, so a broadcast is the only reliable way to put the sheet on screen.
@@ -624,6 +628,9 @@ fun ChatScreen(
                     showSettings = false
                     onDisconnect()
                 },
+                onCheckUpdate = onCheckUpdate,
+                onDownloadUpdate = onDownloadUpdate,
+                onInstallUpdate = onInstallUpdate,
             )
         }
     }
@@ -648,6 +655,9 @@ private fun SettingsSheet(
     onDismissError: () -> Unit,
     onOpenHelp: () -> Unit,
     onScanQr: () -> Unit,
+    onCheckUpdate: () -> Unit,
+    onDownloadUpdate: () -> Unit,
+    onInstallUpdate: () -> Unit,
     onDisconnect: () -> Unit,
 ) {
     Column(
@@ -731,7 +741,23 @@ private fun SettingsSheet(
             modifier = Modifier.fillMaxWidth(),
         ) {
             Column(Modifier.padding(14.dp)) {
-                Text("当前连接", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                // The update check rides on the "当前连接" line, at its right: it describes the
+                // build the user is running, and keeping it here avoids a separate panel that
+                // shifted everything below it every time its state changed.
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        "当前连接",
+                        fontSize = 10.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f),
+                    )
+                    UpdatePill(
+                        update = state.update,
+                        onCheck = onCheckUpdate,
+                        onDownload = onDownloadUpdate,
+                        onInstall = onInstallUpdate,
+                    )
+                }
                 Spacer(Modifier.height(3.dp))
                 Text(
                     state.urlDraft,
@@ -761,6 +787,42 @@ private fun SettingsSheet(
                     fontSize = 10.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                // The pill is one line; anything longer lives here (why the check failed, what
+                // the new release says, how far the download got).
+                when (val u = state.update) {
+                    is com.dsh.remote.update.UpdateState.Failed -> {
+                        Spacer(Modifier.height(4.dp))
+                        Text(u.message, fontSize = 10.sp, color = MaterialTheme.colorScheme.error)
+                    }
+                    is com.dsh.remote.update.UpdateState.Available -> {
+                        if (u.release.notes.isNotBlank()) {
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                u.release.notes,
+                                fontSize = 10.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                    is com.dsh.remote.update.UpdateState.Downloading -> {
+                        Spacer(Modifier.height(4.dp))
+                        LinearProgressIndicator(
+                            progress = { u.progress },
+                            modifier = Modifier.fillMaxWidth().height(3.dp),
+                        )
+                        Spacer(Modifier.height(3.dp))
+                        Text(
+                            if (u.total > 0) {
+                                "${formatBytes(u.received)} / ${formatBytes(u.total)}"
+                            } else {
+                                formatBytes(u.received)
+                            },
+                            fontSize = 10.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    else -> Unit
+                }
             }
         }
 
@@ -769,6 +831,89 @@ private fun SettingsSheet(
             Text("断开连接", color = MaterialTheme.colorScheme.error)
         }
     }
+}
+
+/**
+ * Self-update, compressed into the "当前连接" line.
+ *
+ * One tappable pill rather than a panel: the check is a single action, and the panel it would
+ * otherwise live in moved the address and workspace lines around every time its state changed.
+ * Tapping it does whatever the current state allows -- check, then download, then install -- so
+ * the user never has to hunt for the next button.
+ *
+ * The states stay explicit instead of a spinner that may never end: an update check that
+ * silently fails on a phone with no route to GitHub would otherwise look like a hung app, so
+ * every outcome says what happened.
+ */
+@Composable
+private fun UpdatePill(
+    update: com.dsh.remote.update.UpdateState,
+    onCheck: () -> Unit,
+    onDownload: () -> Unit,
+    onInstall: () -> Unit,
+) {
+    val muted = MaterialTheme.colorScheme.onSurfaceVariant
+    val accent = MaterialTheme.colorScheme.primary
+    val label: String
+    val tint: Color
+    val busy: Boolean
+    val action: () -> Unit = when (update) {
+        is com.dsh.remote.update.UpdateState.Idle -> onCheck
+        is com.dsh.remote.update.UpdateState.Checking -> ({})
+        is com.dsh.remote.update.UpdateState.UpToDate -> onCheck
+        is com.dsh.remote.update.UpdateState.Available -> onDownload
+        is com.dsh.remote.update.UpdateState.Downloading -> ({})
+        is com.dsh.remote.update.UpdateState.ReadyToInstall -> onInstall
+        is com.dsh.remote.update.UpdateState.Failed -> onCheck
+    }
+    when (update) {
+        is com.dsh.remote.update.UpdateState.Idle -> {
+            label = "检查更新"; tint = accent; busy = false
+        }
+        is com.dsh.remote.update.UpdateState.Checking -> {
+            label = "检查中…"; tint = muted; busy = true
+        }
+        is com.dsh.remote.update.UpdateState.UpToDate -> {
+            label = "已是最新 ${update.latest}"; tint = muted; busy = false
+        }
+        is com.dsh.remote.update.UpdateState.Available -> {
+            label = "可更新 ${update.release.version.name}"; tint = accent; busy = false
+        }
+        is com.dsh.remote.update.UpdateState.Downloading -> {
+            label = if (update.total > 0) {
+                "下载中 ${(update.progress * 100).toInt()}%"
+            } else {
+                "下载中"
+            }
+            tint = accent; busy = true
+        }
+        is com.dsh.remote.update.UpdateState.ReadyToInstall -> {
+            label = "点此安装 ${update.release.version.name}"; tint = accent; busy = false
+        }
+        is com.dsh.remote.update.UpdateState.Failed -> {
+            label = "检查失败，点此重试"; tint = MaterialTheme.colorScheme.error; busy = false
+        }
+    }
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(50))
+            .clickable(enabled = !busy, onClick = action)
+            .padding(horizontal = 8.dp, vertical = 3.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (busy) {
+            CircularProgressIndicator(Modifier.size(10.dp), strokeWidth = 1.4.dp, color = tint)
+            Spacer(Modifier.width(4.dp))
+        }
+        Text(label, fontSize = 10.sp, color = tint, maxLines = 1)
+    }
+}
+
+/** `1.4 MB` — enough for a download line, no locale formatting needed. */
+private fun formatBytes(bytes: Long): String = when {
+    bytes >= 1_048_576 -> String.format("%.1f MB", bytes / 1_048_576.0)
+    bytes >= 1024 -> String.format("%.0f KB", bytes / 1024.0)
+    else -> "$bytes B"
 }
 
 @Composable

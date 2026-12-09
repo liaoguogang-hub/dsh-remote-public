@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.Context
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.dsh.remote.BuildConfig
 import com.dsh.remote.data.ConnectMode
 import com.dsh.remote.data.SessionCache
 import com.dsh.remote.data.Settings
@@ -185,6 +186,8 @@ data class ChatUiState(
      * the app silently switches to the public tunnel the user should be able to see that — it
      * explains both the latency change and the "it stopped working at home" symptom.
      */
+    /** Self-update state, shown on the "当前连接" line of the settings sheet. */
+    val update: com.dsh.remote.update.UpdateState = com.dsh.remote.update.UpdateState.Idle,
     val route: ConnectionRoute = ConnectionRoute.Unknown,
     /** A one-line note about a route change, cleared once the user dismisses it. */
     val routeNotice: String? = null,
@@ -260,6 +263,8 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _state = MutableStateFlow(ChatUiState())
     val state: StateFlow<ChatUiState> = _state.asStateFlow()
+
+    private val updater = com.dsh.remote.update.Updater(appContext)
 
     private var followStreamId: String? = null
     private val seen = mutableSetOf<String>()
@@ -2412,6 +2417,109 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         ConnectMode.Lan -> ConnectionRoute.Lan
         ConnectMode.Tunnel -> ConnectionRoute.Tunnel
         ConnectMode.Custom -> ConnectionRoute.Custom
+    }
+
+    /**
+     * Check GitHub Releases for a newer build.
+     *
+     * Runs off the connection path entirely: an update check must never be able to delay or fail
+     * a DSH connection, and a phone with no route to GitHub is still a perfectly working remote.
+     * That is why every failure lands in [UpdateState.Failed] rather than in the connection error.
+     */
+    fun checkForUpdate() {
+        if (_state.value.update is com.dsh.remote.update.UpdateState.Checking) return
+        _state.update { it.copy(update = com.dsh.remote.update.UpdateState.Checking) }
+        viewModelScope.launch {
+            runCatching { updater.fetchLatest() }
+                .onSuccess { release ->
+                    val verdict = com.dsh.remote.update.UpdateChecker.decide(
+                        BuildConfig.VERSION_NAME,
+                        BuildConfig.VERSION_CODE,
+                        release,
+                    )
+                    _state.update {
+                        it.copy(
+                            update = when (verdict) {
+                                is com.dsh.remote.update.UpdateCheck.Available ->
+                                    com.dsh.remote.update.UpdateState.Available(verdict.release)
+                                is com.dsh.remote.update.UpdateCheck.UpToDate ->
+                                    com.dsh.remote.update.UpdateState.UpToDate(verdict.latest.name)
+                                is com.dsh.remote.update.UpdateCheck.Failed ->
+                                    com.dsh.remote.update.UpdateState.Failed(verdict.message)
+                            },
+                        )
+                    }
+                }
+                .onFailure { t ->
+                    _state.update {
+                        it.copy(
+                            update = com.dsh.remote.update.UpdateState.Failed(
+                                t.message ?: "检查更新失败"
+                            ),
+                        )
+                    }
+                }
+        }
+    }
+
+    /** Download the offered release, verify it, then fire the system installer. */
+    fun downloadAndInstallUpdate() {
+        val release = (_state.value.update as? com.dsh.remote.update.UpdateState.Available)?.release
+            ?: return
+        if (_state.value.update is com.dsh.remote.update.UpdateState.Downloading) return
+        _state.update {
+            it.copy(update = com.dsh.remote.update.UpdateState.Downloading(release, 0, release.bytes))
+        }
+        viewModelScope.launch {
+            runCatching {
+                updater.download(release) { received, total ->
+                    _state.update {
+                        it.copy(
+                            update = com.dsh.remote.update.UpdateState.Downloading(
+                                release, received, total),
+                        )
+                    }
+                }
+            }.onSuccess { apk ->
+                _state.update {
+                    it.copy(update = com.dsh.remote.update.UpdateState.ReadyToInstall(release, apk))
+                }
+                if (updater.canInstall()) {
+                    runCatching { updater.install(apk) }.onFailure { t ->
+                        _state.update {
+                            it.copy(
+                                update = com.dsh.remote.update.UpdateState.Failed(
+                                    t.message ?: "无法调起安装器"),
+                            )
+                        }
+                    }
+                }
+                // When installation is not permitted yet, ReadyToInstall stays on screen and the
+                // pill's next tap opens the "install unknown apps" screen instead of doing nothing.
+            }.onFailure { t ->
+                _state.update {
+                    it.copy(
+                        update = com.dsh.remote.update.UpdateState.Failed(
+                            t.message ?: "下载更新失败"),
+                    )
+                }
+            }
+        }
+    }
+
+    /** Retry the installer after the user granted "install unknown apps". */
+    fun installDownloadedUpdate() {
+        val ready = (_state.value.update as? com.dsh.remote.update.UpdateState.ReadyToInstall) ?: return
+        if (!updater.canInstall()) {
+            updater.openInstallPermissionSettings()
+            return
+        }
+        runCatching { updater.install(ready.apk) }.onFailure { t ->
+            _state.update {
+                it.copy(update = com.dsh.remote.update.UpdateState.Failed(
+                    t.message ?: "无法调起安装器"))
+            }
+        }
     }
 
     fun dismissError() = _state.update { it.copy(error = null) }

@@ -162,6 +162,9 @@ class MainActivity : ComponentActivity() {
                         Screen.Chat -> ChatScreen(
                             state = state,
                             toolsRequest = toolsRequest,
+                            onCheckUpdate = viewModel::checkForUpdate,
+                            onDownloadUpdate = viewModel::downloadAndInstallUpdate,
+                            onInstallUpdate = viewModel::installDownloadedUpdate,
                             toolsPreselect = toolsPreselect,
                             onSend = viewModel::send,
                             onStop = viewModel::stop,

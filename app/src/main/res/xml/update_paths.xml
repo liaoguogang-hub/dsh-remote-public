@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Paths the update FileProvider may expose.
+
+  Only the cache subdirectory the updater writes to: a provider rooted at the whole cache (or,
+  worse, filesDir) would hand any app that receives one of our content URIs a way to read whatever
+  else lives there.
+-->
+<paths>
+    <cache-path
+        name="updates"
+        path="updates/" />
+</paths>

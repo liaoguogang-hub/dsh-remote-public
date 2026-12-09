@@ -98,7 +98,16 @@ gh release create v4.21.4 "dist/DSH-Remote-v4.21.4.apk" \
   --title "DSH Remote v4.21.4 — <一句话>" --notes-file .relnotes.md
 ```
 
-`.relnotes.md` 开头放下载区（市场站可能抓 Release 描述作为兜底展示，README 抓取目前不刷新）：
+`.relnotes.md` 必须带 `<!-- versionCode: N -->` 标记，且放在开头（App 的「检查更新」从这条
+Release 里读真实的 versionCode：GitHub 不提供这个字段，而本项目的 versionCode 是手工递增的
+92→108，与版本号没有公式关系。缺这个标记时 App 只能用版本名比较，等于少了「版本名写错」的
+保护）：
+
+```markdown
+<!-- versionCode: 108 -->
+```
+
+然后放下载区（市场站可能抓 Release 描述作为兜底展示，README 抓取目前不刷新）：
 
 ```markdown
 ## ⬇️ 下载手机端 App
